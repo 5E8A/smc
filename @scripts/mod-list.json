@@ -16,8 +16,14 @@
       "c2me-fabric",
       "zfastnoise",
       "badoptimizations",
-      "better-block-entities",
-      "scalablelux"
+      "scalablelux",
+      "asyncparticles",
+      "asynclogger",
+      "gnetum",
+      "ixeris",
+      "obe",
+      "rsls",
+      "quick-pack"
     ]
   },
   {
