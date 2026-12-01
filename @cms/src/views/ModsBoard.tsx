@@ -82,8 +82,7 @@ export function ModsBoard() {
 
   const categorizedSlugs = useMemo(() => new Set(columns?.flatMap((c) => c.slugs) ?? []), [columns]);
   /** Only compare when the pack listing is complete - a partial one would mark mods stale for no reason. */
-  const packProblems = pack ? [...pack.failures, ...pack.unresolved] : [];
-  const packComplete = pack !== null && packProblems.length === 0;
+  const packComplete = pack?.complete === true;
   const packSlugs = useMemo(() => new Set(pack?.slugs ?? []), [pack]);
   const uncategorizedSlugs = useMemo(
     () => (pack ? pack.slugs.filter((s) => !categorizedSlugs.has(s)) : []),
@@ -107,11 +106,14 @@ export function ModsBoard() {
     runConsole.append(SOURCE, `modpack ${MODRINTH_PROJECT_ID} · version ${pack.version}`);
     runConsole.append(
       SOURCE,
-      `${pack.dependencyCount} embedded deps · ${pack.slugs.length} matched · ${pack.unmatchable.length} bundled · ` +
-        `${pack.unresolved.length} missing · ${pack.failures.length} rejected`
+      `${pack.dependencyCount} embedded deps · ${pack.slugs.length} resolved to slugs · ` +
+        `${pack.unmatchable.length} unidentified · ${pack.unresolved.length} missing · ${pack.failures.length} rejected`
     );
+    for (const { jar, slug } of pack.bundledMatches) {
+      runConsole.append(SOURCE, `⚠ bundled jar has no project id, matched by file name: ${jar} -> ${slug}`);
+    }
     for (const jar of pack.unmatchable) {
-      runConsole.append(SOURCE, `⚠ bundled jar has no Modrinth project id, cannot be matched: ${jar}`);
+      runConsole.append(SOURCE, `✗ bundled jar has no project id and its file name resolved to nothing: ${jar}`);
     }
     for (const failure of pack.failures) runConsole.append(SOURCE, `✗ rejected: ${failure}`);
     for (const ref of pack.unresolved) runConsole.append(SOURCE, `✗ missing: ${ref} - 200 but absent from response`);
@@ -381,8 +383,8 @@ export function ModsBoard() {
       {pack && !packLoading && !packComplete && (
         <Banner variant="error">
           <span className="font-mono break-all">
-            Pack comparison incomplete - {packProblems.length} of {pack.dependencyCount} entries could not be resolved, so
-            staleness is not evaluated:
+            Pack comparison incomplete - {pack.failures.length + pack.unresolved.length + pack.unmatchable.length} of{" "}
+            {pack.dependencyCount} entries could not be resolved, so staleness is not evaluated:
           </span>
           <ul className="mt-1 space-y-0.5 font-mono text-[10px]">
             {pack.failures.map((f) => (
@@ -390,6 +392,9 @@ export function ModsBoard() {
             ))}
             {pack.unresolved.map((u) => (
               <li key={u}>missing · {u} - accepted the request but returned nothing</li>
+            ))}
+            {pack.unmatchable.map((jar) => (
+              <li key={jar}>unidentified · {jar} - no project id, and its file name is not a Modrinth project</li>
             ))}
           </ul>
         </Banner>

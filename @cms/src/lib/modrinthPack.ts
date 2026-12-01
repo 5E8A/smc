@@ -25,7 +25,9 @@ export interface PackSnapshot {
   version: string;
   /** Slugs resolved from the pack's embedded dependencies. */
   slugs: string[];
-  /** Embedded dependencies with no Modrinth project (bundled jars) - unmatchable by design. */
+  /** Bundled jars (no project id) identified from their file name, verified against Modrinth. */
+  bundledMatches: { jar: string; slug: string }[];
+  /** Bundled jars that could not be identified, so the comparison is incomplete. */
   unmatchable: string[];
   /** Ids Modrinth rejected even when isolated, so the comparison is incomplete. */
   failures: string[];
@@ -33,6 +35,8 @@ export interface PackSnapshot {
   unresolved: string[];
   /** Number of embedded dependencies the published version declares. */
   dependencyCount: number;
+  /** True when every declared dependency was identified, so staleness can be trusted. */
+  complete: boolean;
 }
 
 const USER_AGENT = "SMCSite/cms-mods";
@@ -139,6 +143,50 @@ export const searchProjects = async (query: string): Promise<ModrinthProject[]> 
   return Array.isArray(body.hits) ? body.hits : [];
 };
 
+/** Loader/artifact suffixes a jar name appends after the mod name. */
+const LOADER_SUFFIXES = new Set(["fabric", "forge", "neoforge", "quilt", "common", "client", "server"]);
+
+/**
+ * Slugs a jar file name plausibly maps to, most specific first:
+ * `lithium-fabric-0.26.0+mc26.3.jar` -> `["lithium-fabric", "lithium"]`.
+ * Version/build segments end the name, and only loader suffixes are ever stripped, so
+ * `better-block-entities-2.0.0.jar` never degrades into `better`.
+ */
+export const slugCandidates = (fileName: string): string[] => {
+  const segments = fileName
+    .replace(/\.jar$/i, "")
+    .trim()
+    .toLowerCase()
+    .split(/[-_\s]+/)
+    .filter(Boolean);
+
+  const nameParts: string[] = [];
+  for (const segment of segments) {
+    if (/^(v?\d|mc\d)/i.test(segment) || segment.includes("+")) break;
+    nameParts.push(segment);
+  }
+  if (nameParts.length === 0) return [];
+
+  const candidates = [nameParts.join("-")];
+  while (nameParts.length > 1 && LOADER_SUFFIXES.has(nameParts[nameParts.length - 1]!)) {
+    nameParts.pop();
+    candidates.push(nameParts.join("-"));
+  }
+  return candidates;
+};
+
+/** Best-effort verification of jar-name candidates; unresolved names are simply not returned. */
+const verifySlugs = async (candidates: string[]): Promise<Set<string>> => {
+  const unique = [...new Set(candidates.filter(isProjectRef))];
+  if (unique.length === 0) return new Set();
+  try {
+    const { projects } = await lookupProjects(unique);
+    return new Set(projects.map((p) => p.slug).filter(isProjectRef));
+  } catch {
+    return new Set();
+  }
+};
+
 /** Read the published modpack version and resolve its embedded dependencies to slugs. */
 export const fetchPack = async (projectId: string = MODRINTH_PROJECT_ID): Promise<PackSnapshot> => {
   const projectRes = await fetch(`${MODRINTH_API_BASE}/project/${projectId}`, {
@@ -160,24 +208,38 @@ export const fetchPack = async (projectId: string = MODRINTH_PROJECT_ID): Promis
     (d) => d.dependency_type === "embedded"
   );
 
-  // Modrinth reports `project_id: null` for bundled jars that are not hosted on Modrinth
-  // (3.4.1 ships lithium-fabric-0.26.0+mc26.3.jar that way). Those refs are deliberately NOT
-  // filtered: sending them makes Modrinth reject with "invalid type: null", which lets the lookup
-  // bisect down to the culprit and report it by name. Dropping them quietly is how this board used
-  // to end up claiming every mod was stale.
-  const unmatchable = embedded
-    .filter((d) => !isProjectRef(d.project_id))
-    .map((d) => d.file_name?.trim() || "(unnamed dependency)");
-  const refs = [...new Set(embedded.map((d) => d.project_id))] as string[];
+  // A dependency without a project id cannot be looked up directly. Modrinth leaves those in the
+  // pack when a build ships a jar it does not host (3.4.1 declares `project_id: null` for
+  // lithium-fabric-0.26.0+mc26.3.jar). Sending the null makes Modrinth reject the whole batch
+  // ("invalid type: null, expected a str"), so identify such jars by file name instead - verified
+  // against Modrinth, never assumed - and only report the ones that stay unidentified.
+  const bundled = embedded.filter((d) => !isProjectRef(d.project_id));
+  const jarNames = bundled.map((d) => d.file_name?.trim() || "");
+  const verified = await verifySlugs(jarNames.flatMap(slugCandidates));
 
+  const bundledMatches: { jar: string; slug: string }[] = [];
+  const unmatchable: string[] = [];
+  for (const jar of jarNames) {
+    // Longest candidate that Modrinth actually knows wins, so `sodium-extra-…` never becomes `sodium`.
+    const slug = slugCandidates(jar).find((candidate) => verified.has(candidate));
+    if (slug) bundledMatches.push({ jar: jar || "(unnamed dependency)", slug });
+    else unmatchable.push(jar || "(unnamed dependency)");
+  }
+
+  const refs = [...new Set(embedded.map((d) => d.project_id).filter(isProjectRef))];
   const { projects, failures, unresolved } = await lookupProjects(refs);
+
+  const slugs = new Set(projects.map((p) => p.slug).filter(isProjectRef));
+  for (const { slug } of bundledMatches) slugs.add(slug);
 
   return {
     version: version.version_number || versionId,
-    slugs: [...new Set(projects.map((p) => p.slug).filter(isProjectRef))],
+    slugs: [...slugs],
+    bundledMatches,
     unmatchable,
     failures,
     unresolved,
     dependencyCount: embedded.length,
+    complete: failures.length === 0 && unresolved.length === 0 && unmatchable.length === 0,
   };
 };
