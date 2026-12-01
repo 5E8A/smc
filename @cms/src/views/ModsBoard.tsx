@@ -10,25 +10,25 @@ import {
   WarningIcon,
   XIcon,
 } from "@phosphor-icons/react";
-import { MODRINTH_API_BASE, MODRINTH_CDN, MODRINTH_PROJECT_ID } from "@smc/shared/constants";
+import { MODRINTH_CDN, MODRINTH_PROJECT_ID } from "@smc/shared/constants";
 import { getModList, putModList } from "../api";
 import type { Issue, ModListColumn } from "../types";
 import { useRunConsole } from "../lib/runConsole";
+import {
+  fetchPack,
+  fetchProjects,
+  searchProjects,
+  type ModrinthProject,
+  type PackSnapshot,
+} from "../lib/modrinthPack";
 import { Button } from "../components/ui/fields";
 import { Banner } from "../components/ui/Banner";
 
-interface ModrinthProject {
-  id: string;
-  slug: string;
-  title: string;
-  description?: string;
-  icon_url?: string | null;
-}
-
-const USER_AGENT = "SMCSite/cms-mods";
-
 const safeIconUrl = (url: string | null | undefined): string | null =>
   typeof url === "string" && url.startsWith(MODRINTH_CDN) ? url : null;
+
+/** Runner console source for pack diagnostics. */
+const SOURCE = "pack";
 
 const slugFromInput = (input: string): string => {
   const trimmed = input.trim();
@@ -46,76 +46,6 @@ const slugFromInput = (input: string): string => {
     return "";
   }
   return /^[a-z0-9][a-z0-9-]*$/.test(trimmed) ? trimmed : "";
-};
-
-const fetchProjects = async (slugs: string[]): Promise<Map<string, ModrinthProject>> => {
-  const out = new Map<string, ModrinthProject>();
-  if (slugs.length === 0) return out;
-  for (let i = 0; i < slugs.length; i += 100) {
-    const batch = slugs.slice(i, i + 100);
-    const res = await fetch(`${MODRINTH_API_BASE}/projects?ids=${encodeURIComponent(JSON.stringify(batch))}`, {
-      headers: { "User-Agent": USER_AGENT },
-    });
-    if (!res.ok) return out;
-    const body = (await res.json()) as ModrinthProject[];
-    if (!Array.isArray(body)) return out;
-    for (const p of body) out.set(p.slug, p);
-  }
-  return out;
-};
-
-const searchProjects = async (query: string): Promise<ModrinthProject[]> => {
-  const params = new URLSearchParams({
-    query,
-    facets: JSON.stringify([["project_type:mod"]]),
-    limit: "10",
-  });
-  const res = await fetch(`${MODRINTH_API_BASE}/search?${params}`, { headers: { "User-Agent": USER_AGENT } });
-  if (!res.ok) return [];
-  const body = (await res.json()) as { hits?: ModrinthProject[] };
-  return Array.isArray(body.hits) ? body.hits : [];
-};
-
-interface ModrinthVersion {
-  id: string;
-  project_id: string;
-  version_number: string;
-  dependencies: { project_id: string; dependency_type: string }[];
-}
-
-const fetchPackSlugs = async (): Promise<string[]> => {
-  const projectRes = await fetch(`${MODRINTH_API_BASE}/project/${MODRINTH_PROJECT_ID}`, {
-    headers: { "User-Agent": USER_AGENT },
-  });
-  if (!projectRes.ok) throw new Error(`Modrinth project ${projectRes.status}`);
-  const project = (await projectRes.json()) as { versions: string[] };
-  if (!project.versions?.length) throw new Error("No versions found for modpack");
-
-  const versionId = project.versions[project.versions.length - 1]!;
-  const versionRes = await fetch(`${MODRINTH_API_BASE}/version/${versionId}`, {
-    headers: { "User-Agent": USER_AGENT },
-  });
-  if (!versionRes.ok) throw new Error(`Modrinth version ${versionRes.status}`);
-  const version = (await versionRes.json()) as ModrinthVersion;
-
-  const depIds = [
-    ...new Set(version.dependencies.filter((d) => d.dependency_type === "embedded").map((d) => d.project_id)),
-  ];
-  if (depIds.length === 0) return [];
-
-  const slugs: string[] = [];
-  for (let i = 0; i < depIds.length; i += 100) {
-    const batch = depIds.slice(i, i + 100);
-    const res = await fetch(`${MODRINTH_API_BASE}/projects?ids=${encodeURIComponent(JSON.stringify(batch))}`, {
-      headers: { "User-Agent": USER_AGENT },
-    });
-    if (!res.ok) continue;
-    const body = (await res.json()) as { slug: string }[];
-    if (Array.isArray(body)) {
-      for (const p of body) slugs.push(p.slug);
-    }
-  }
-  return [...new Set(slugs)];
 };
 
 interface Draft {
@@ -143,7 +73,7 @@ export function ModsBoard() {
   const [dragOver, setDragOver] = useState<{ col: string; index: number } | null>(null);
   const searchTimers = useRef<Record<string, number>>({});
 
-  const [packSlugs, setPackSlugs] = useState<string[] | null>(null);
+  const [pack, setPack] = useState<PackSnapshot | null>(null);
   const [packLoading, setPackLoading] = useState(true);
   const [packError, setPackError] = useState<string | null>(null);
 
@@ -151,17 +81,61 @@ export function ModsBoard() {
   const slugSet = useMemo(() => new Set(slack), [slack]);
 
   const categorizedSlugs = useMemo(() => new Set(columns?.flatMap((c) => c.slugs) ?? []), [columns]);
+  /** Only compare when the pack listing is complete - a partial one would mark mods stale for no reason. */
+  const packProblems = pack ? [...pack.failures, ...pack.unresolved] : [];
+  const packComplete = pack !== null && packProblems.length === 0;
+  const packSlugs = useMemo(() => new Set(pack?.slugs ?? []), [pack]);
   const uncategorizedSlugs = useMemo(
-    () => (packSlugs ? packSlugs.filter((s) => !categorizedSlugs.has(s)) : []),
-    [packSlugs, categorizedSlugs]
+    () => (pack ? pack.slugs.filter((s) => !categorizedSlugs.has(s)) : []),
+    [pack, categorizedSlugs]
   );
-  const staleSlugs = useMemo(
-    () =>
-      packSlugs
-        ? new Set(columns?.flatMap((c) => c.slugs).filter((s) => !packSlugs.includes(s)) ?? [])
-        : new Set<string>(),
-    [packSlugs, columns]
-  );
+  const staleSlugs = useMemo(() => {
+    // Never guess: an incomplete pack lookup would mark every mod stale.
+    if (!packComplete || !columns) return new Set<string>();
+    return new Set(columns.flatMap((c) => c.slugs).filter((s) => !packSlugs.has(s)));
+  }, [packComplete, columns, packSlugs]);
+  const staleList = useMemo(() => [...staleSlugs].sort(), [staleSlugs]);
+
+  // Pack diagnostics belong in the runner console, which is where every other pipeline reports.
+  const loggedPack = useRef<PackSnapshot | null>(null);
+  const loggedPackError = useRef<string | null>(null);
+  useEffect(() => {
+    if (!pack || columns === null || loggedPack.current === pack) return;
+    loggedPack.current = pack;
+
+    runConsole.begin(SOURCE);
+    runConsole.append(SOURCE, `modpack ${MODRINTH_PROJECT_ID} · version ${pack.version}`);
+    runConsole.append(
+      SOURCE,
+      `${pack.dependencyCount} embedded deps · ${pack.slugs.length} matched · ${pack.unmatchable.length} bundled · ` +
+        `${pack.unresolved.length} missing · ${pack.failures.length} rejected`
+    );
+    for (const jar of pack.unmatchable) {
+      runConsole.append(SOURCE, `⚠ bundled jar has no Modrinth project id, cannot be matched: ${jar}`);
+    }
+    for (const failure of pack.failures) runConsole.append(SOURCE, `✗ rejected: ${failure}`);
+    for (const ref of pack.unresolved) runConsole.append(SOURCE, `✗ missing: ${ref} - 200 but absent from response`);
+    if (!packComplete) {
+      runConsole.append(SOURCE, "✗ comparison incomplete - staleness not evaluated");
+      runConsole.finish(SOURCE, "error");
+      return;
+    }
+    runConsole.append(
+      SOURCE,
+      staleList.length > 0 ? `⚠ ${staleList.length} stale: ${staleList.join(", ")}` : "✓ no stale mods"
+    );
+    runConsole.finish(SOURCE, "ok");
+  }, [pack, columns, packComplete, staleList, runConsole]);
+
+  useEffect(() => {
+    if (!packError || loggedPackError.current === packError) return;
+    loggedPackError.current = packError;
+
+    runConsole.begin(SOURCE);
+    runConsole.append(SOURCE, `✗ pack lookup failed: ${packError}`);
+    runConsole.append(SOURCE, "✗ staleness not evaluated - nothing flagged stale");
+    runConsole.finish(SOURCE, "error");
+  }, [packError, runConsole]);
 
   const cancelSearch = useCallback((key: string) => {
     window.clearTimeout(searchTimers.current[key]);
@@ -199,10 +173,20 @@ export function ModsBoard() {
   }, []);
 
   useEffect(() => {
-    fetchPackSlugs()
-      .then(setPackSlugs)
-      .catch((err) => setPackError(err instanceof Error ? err.message : String(err)))
-      .finally(() => setPackLoading(false));
+    let cancelled = false;
+    fetchPack()
+      .then((snapshot) => {
+        if (!cancelled) setPack(snapshot);
+      })
+      .catch((err) => {
+        if (!cancelled) setPackError(err instanceof Error ? err.message : String(err));
+      })
+      .finally(() => {
+        if (!cancelled) setPackLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
   }, []);
 
   const refreshMeta = useCallback(async (list: ModListColumn[]) => {
@@ -387,17 +371,46 @@ export function ModsBoard() {
         </div>
       )}
       {packError && !packLoading && (
-        <Banner variant="warn" dismissable onDismiss={() => setPackError(null)}>
-          <span className="font-mono">Pack metadata: {packError}</span>
+        <Banner variant="error" dismissable onDismiss={() => setPackError(null)}>
+          <span className="font-mono break-all">Pack lookup failed: {packError}</span>
+          <p className="mt-1 text-[11px] opacity-80">
+            The pack contents are unknown, so nothing is flagged as stale - fix the lookup instead of trusting a count.
+          </p>
         </Banner>
       )}
-      {packSlugs && !packLoading && (
-        <div className="flex items-center gap-3 text-[11px] text-zinc-500">
-          <span>
-            📦 {packSlugs.length} mods in pack · {categorizedSlugs.size} categorized · {uncategorizedSlugs.length}{" "}
-            uncategorized
-            {staleSlugs.size > 0 && <span className="text-amber-400"> · {staleSlugs.size} stale</span>}
+      {pack && !packLoading && !packComplete && (
+        <Banner variant="error">
+          <span className="font-mono break-all">
+            Pack comparison incomplete - {packProblems.length} of {pack.dependencyCount} entries could not be resolved, so
+            staleness is not evaluated:
           </span>
+          <ul className="mt-1 space-y-0.5 font-mono text-[10px]">
+            {pack.failures.map((f) => (
+              <li key={f}>rejected · {f}</li>
+            ))}
+            {pack.unresolved.map((u) => (
+              <li key={u}>missing · {u} - accepted the request but returned nothing</li>
+            ))}
+          </ul>
+        </Banner>
+      )}
+      {pack && !packLoading && (
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-[11px] text-zinc-500">
+          <span>
+            📦 {pack.slugs.length} mods in pack ({pack.version}) · {categorizedSlugs.size} categorized ·{" "}
+            {uncategorizedSlugs.length} uncategorized
+          </span>
+          {packComplete ? (
+            staleSlugs.size > 0 ? (
+              <span className="text-amber-400" title={staleList.join(", ")}>
+                · {staleSlugs.size} stale
+              </span>
+            ) : (
+              <span className="text-green-500">· none stale</span>
+            )
+          ) : (
+            <span className="text-amber-400">· staleness not checked - see the runner console</span>
+          )}
         </div>
       )}
 
@@ -649,7 +662,7 @@ export function ModsBoard() {
           );
         })}
 
-        {packSlugs && uncategorizedSlugs.length > 0 && (
+        {pack && uncategorizedSlugs.length > 0 && (
           <section
             key={UNCATEGORIZED_KEY}
             className="min-h-48 rounded-lg border border-dashed border-amber-800 bg-amber-950/20 p-3"
